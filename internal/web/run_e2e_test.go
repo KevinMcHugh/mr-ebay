@@ -1,6 +1,7 @@
 package web_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -181,6 +182,78 @@ func TestSearchEbayStoresNothing(t *testing.T) {
 	h := web.New(e.store, ebay.New(ebay.Config{}), e.url).Handler()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/api/ebay/search?q=x", nil)
+	req.Header.Set("Authorization", "Bearer "+e.key)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "not configured") {
+		t.Fatalf("unconfigured: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// TestGetEbayItem fetches one item's description and details from the fake
+// eBay by each kind of id, and checks it stores nothing.
+func TestGetEbayItem(t *testing.T) {
+	e := newEnv(t)
+	tie := ebaytest.Aspects(ebaytest.Detail("v1|257880716780|0", "Viyella tie", "18.00"),
+		"Length", `Long (More Than 60")`, "Fabric Type", "55% Wool, 45% Cotton")
+	tie["description"] = `<html><head><style>.x{}</style></head><body><div class="tmpl"><p>Length: 63 inches<br>Width: 3&nbsp;inches</p><script>track()</script></div></body></html>`
+	tie["conditionDescription"] = "Tiny pull near the tip"
+	tie["itemEndDate"] = "2099-01-01T00:00:00.000Z"
+	e.ebay.Details["v1|257880716780|0"] = tie
+
+	var it listings.Item
+	e.do("GET", "/api/ebay/items/v1%7C257880716780%7C0", e.key, nil, http.StatusOK, &it)
+	if it.Listing.EbayItemID != "v1|257880716780|0" || it.Listing.ID != "" || it.Listing.TotalCents != 1800 || it.LegacyItemID != "257880716780" ||
+		it.State != "active" || it.Availability != "IN_STOCK" || it.ConditionDescription != "Tiny pull near the tip" ||
+		it.Description != "Length: 63 inches\nWidth: 3 inches" || it.DescriptionTruncated ||
+		len(it.Aspects) != 2 || it.Aspects[0] != (listings.Aspect{Name: "Length", Value: `Long (More Than 60")`}) {
+		t.Fatalf("item %+v", it)
+	}
+
+	// The bare item number goes through getItemByLegacyId.
+	e.do("GET", "/api/ebay/items/257880716780?marketplace=ebay_us", e.key, nil, http.StatusOK, &it)
+	if it.Listing.Title != "Viyella tie" || it.Listing.Marketplace != "EBAY_US" {
+		t.Fatalf("by legacy id %+v", it)
+	}
+	if got := e.ebay.ItemRequests(); len(got) != 2 || got[0] != "v1|257880716780|0" || got[1] != "legacy:257880716780" {
+		t.Fatalf("item requests %v", got)
+	}
+
+	// A long description is cut, and an ended or sold-out item says so.
+	tie["description"] = "<p>" + strings.Repeat("word ", 3000) + "</p>"
+	tie["itemEndDate"] = "2020-01-01T00:00:00.000Z"
+	e.do("GET", "/api/ebay/items/257880716780", e.key, nil, http.StatusOK, &it)
+	if !it.DescriptionTruncated || len([]rune(it.Description)) > listings.MaxDescriptionChars+2 || it.State != "ended" {
+		t.Fatalf("long, ended: %d chars, %v, %s", len(it.Description), it.DescriptionTruncated, it.State)
+	}
+	delete(tie, "itemEndDate")
+	tie["estimatedAvailabilities"] = []map[string]any{{"estimatedAvailabilityStatus": "OUT_OF_STOCK"}}
+	e.do("GET", "/api/ebay/items/257880716780", e.key, nil, http.StatusOK, &it)
+	if it.State != "sold_out" {
+		t.Fatalf("sold out: %s", it.State)
+	}
+
+	// Refused before eBay is asked, or missing there.
+	n := len(e.ebay.ItemRequests())
+	e.do("GET", "/api/ebay/items/not-an-id", e.key, nil, http.StatusUnprocessableEntity, nil)
+	e.do("GET", "/api/ebay/items/1?marketplace=amazon", e.key, nil, http.StatusUnprocessableEntity, nil)
+	if len(e.ebay.ItemRequests()) != n {
+		t.Fatal("a refused id still reached eBay")
+	}
+	e.do("GET", "/api/ebay/items/v1%7C999%7C0", e.key, nil, http.StatusNotFound, nil)
+	e.ebay.Fail = http.StatusInternalServerError
+	e.do("GET", "/api/ebay/items/257880716780", e.key, nil, http.StatusBadGateway, nil)
+	e.ebay.Fail = 0
+
+	// Nothing was stored.
+	var count int
+	if err := e.store.Pool.QueryRow(context.Background(), "SELECT count(*) FROM listings").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("listings stored: %d %v", count, err)
+	}
+
+	// Without eBay credentials, a 502 that says why.
+	h := web.New(e.store, ebay.New(ebay.Config{}), e.url).Handler()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/ebay/items/1", nil)
 	req.Header.Set("Authorization", "Bearer "+e.key)
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "not configured") {

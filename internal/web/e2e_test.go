@@ -518,6 +518,16 @@ func TestMCPTools(t *testing.T) {
 	if adhoc.Total != 1 {
 		t.Fatalf("search_ebay %+v", adhoc)
 	}
+	e.ebay.Details["v1|5|0"] = ebaytest.Aspects(ebaytest.Detail("v1|5|0", "Beta jacket", "90.00"), "Size", "M")
+	var item struct{ Item listings.Item }
+	call("get_item", map[string]any{"itemId": "https://www.ebay.com/itm/Beta-jacket/5?var=1"}, &item)
+	if item.Item.Listing.EbayItemID != "v1|5|0" || item.Item.Description != "Beta jacket" || len(item.Item.Aspects) != 1 {
+		t.Fatalf("get_item %+v", item)
+	}
+	res, err = session.CallTool(ctx, &mcpsdk.CallToolParams{Name: "get_item", Arguments: map[string]any{"itemId": "v1|6|0"}})
+	if err != nil || !res.IsError {
+		t.Fatalf("a missing item should come back as a tool error: %v %+v", err, res)
+	}
 	call("create_search", map[string]any{"name": "Beta", "query": "beta"}, &created)
 	var ran runs.Result
 	call("run_search", map[string]any{"id": created.Search.ID}, &ran)

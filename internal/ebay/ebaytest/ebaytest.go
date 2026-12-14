@@ -1,6 +1,6 @@
-// Package ebaytest is a fake eBay for tests: the token endpoint and the
-// Browse API's item_summary/search, serving items the test sets, with the
-// response shapes eBay uses. Point an ebay.Client at Server.URL.
+// Package ebaytest is a fake eBay for tests: the token endpoint, the
+// Browse API's item_summary/search and getItem, serving items the test
+// sets, with the response shapes eBay uses. Point an ebay.Client at Server.URL.
 package ebaytest
 
 import (
@@ -16,6 +16,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -39,12 +40,16 @@ type Server struct {
 	// Fail, when non-zero, answers every search with this status and an
 	// eBay-style error body.
 	Fail int
-	// RevokeNext makes the next search answer 401, as when a token is
-	// revoked before it expires.
+	// RevokeNext makes the next search or item request answer 401, as
+	// when a token is revoked before it expires.
 	RevokeNext bool
+	// Details are the items getItem serves, keyed by itemId. Build them
+	// with Detail. getItemByLegacyId finds one by its legacyItemId.
+	Details map[string]map[string]any
 
 	tokens   []string
 	searches []url.Values
+	itemReqs []string
 	key      *ecdsa.PrivateKey
 	keyCalls int
 }
@@ -58,10 +63,12 @@ func New(t testing.TB) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{ExpiresIn: 7200, key: key}
+	s := &Server{ExpiresIn: 7200, key: key, Details: map[string]map[string]any{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /identity/v1/oauth2/token", s.token)
 	mux.HandleFunc("GET /buy/browse/v1/item_summary/search", s.search)
+	mux.HandleFunc("GET /buy/browse/v1/item/get_item_by_legacy_id", s.item)
+	mux.HandleFunc("GET /buy/browse/v1/item/{item_id}", s.item)
 	mux.HandleFunc("GET /commerce/notification/v1/public_key/{kid}", s.publicKey)
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(s.Close)
@@ -113,6 +120,76 @@ func Item(id, title, price string) map[string]any {
 		},
 		"itemEndDate": "2026-11-20T18:00:00.000Z",
 	}
+}
+
+// Detail is an item as getItem shapes one: Item's summary fields plus a
+// legacyItemId (the middle of a v1|…|… id), an HTML description, item
+// details (localizedAspects) and an availability.
+func Detail(id, title, price string) map[string]any {
+	it := Item(id, title, price)
+	legacy := id
+	if parts := strings.Split(id, "|"); len(parts) == 3 {
+		legacy = parts[1]
+	}
+	it["legacyItemId"] = legacy
+	it["description"] = "<div><p>" + title + "</p></div>"
+	it["localizedAspects"] = []map[string]any{}
+	it["estimatedAvailabilities"] = []map[string]any{{"estimatedAvailabilityStatus": "IN_STOCK"}}
+	return it
+}
+
+// Aspects sets an item's localizedAspects from name, value pairs.
+func Aspects(item map[string]any, nameValues ...string) map[string]any {
+	var as []map[string]any
+	for i := 0; i+1 < len(nameValues); i += 2 {
+		as = append(as, map[string]any{"type": "STRING", "name": nameValues[i], "value": nameValues[i+1]})
+	}
+	item["localizedAspects"] = as
+	return item
+}
+
+// ItemRequests is the item every getItem request asked for, in order: a
+// v1 id, or "legacy:" and the number.
+func (s *Server) ItemRequests() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.itemReqs...)
+}
+
+func (s *Server) item(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, legacy := r.PathValue("item_id"), r.URL.Query().Get("legacy_item_id")
+	if id == "" {
+		s.itemReqs = append(s.itemReqs, "legacy:"+legacy)
+	} else {
+		s.itemReqs = append(s.itemReqs, id)
+	}
+	live := len(s.tokens) > 0 && r.Header.Get("Authorization") == "Bearer "+s.tokens[len(s.tokens)-1]
+	if !live || s.RevokeNext {
+		s.RevokeNext = false
+		writeJSON(w, http.StatusUnauthorized, ebayError(1001, "Invalid access token"))
+		return
+	}
+	if s.Fail != 0 {
+		writeJSON(w, s.Fail, ebayError(12000, "A system error has occurred"))
+		return
+	}
+	var found map[string]any
+	if id != "" {
+		found = s.Details[id]
+	} else {
+		for _, d := range s.Details {
+			if d["legacyItemId"] == legacy {
+				found = d
+			}
+		}
+	}
+	if found == nil {
+		writeJSON(w, http.StatusNotFound, ebayError(11001, "The specified item Id was not found"))
+		return
+	}
+	writeJSON(w, http.StatusOK, found)
 }
 
 // Tokens is how many tokens it has minted.

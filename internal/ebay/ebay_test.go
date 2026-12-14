@@ -285,3 +285,81 @@ func TestConcurrentSearchesShareOneToken(t *testing.T) {
 		t.Fatalf("minted %d tokens for 8 concurrent searches, want 1", fake.Tokens())
 	}
 }
+
+func TestParseItemID(t *testing.T) {
+	for in, want := range map[string]ebay.ItemRef{
+		"v1|257880716780|0":                     {RESTID: "v1|257880716780|0"},
+		" 257880716780 ":                        {LegacyID: "257880716780"},
+		"https://www.ebay.com/itm/257880716780": {LegacyID: "257880716780"},
+		"https://www.ebay.com/itm/Viyella-Tie/257880716780?hash=x": {LegacyID: "257880716780"},
+		"https://www.ebay.co.uk/itm/257880716780":                  {LegacyID: "257880716780"},
+	} {
+		got, err := ebay.ParseItemID(in)
+		if err != nil || got != want {
+			t.Errorf("%q: %+v %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"", "v1|abc|0", "v2|1|0", "v1|1", "12a", "https://example.com/itm/1", "https://www.ebay.com/sch/1", "../1"} {
+		if _, err := ebay.ParseItemID(in); !errors.Is(err, ebay.ErrBadItemID) {
+			t.Errorf("%q: %v, want ErrBadItemID", in, err)
+		}
+	}
+}
+
+func TestItem(t *testing.T) {
+	fake := ebaytest.New(t)
+	tie := ebaytest.Aspects(ebaytest.Detail("v1|257880716780|0", "Viyella tie", "18.00"),
+		"Length", `Long (More Than 60")`, "Fabric Type", "55% Wool, 45% Cotton")
+	tie["description"] = "<div>Length: 63 inches<br>Width: 3 inches</div>"
+	tie["shortDescription"] = "A wool tie"
+	tie["conditionDescription"] = "A small mark on the back"
+	fake.Details[tie["itemId"].(string)] = tie
+	c := client(fake)
+
+	d, err := c.Item(context.Background(), ebay.ItemRef{RESTID: "v1|257880716780|0"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ItemID != "v1|257880716780|0" || d.LegacyItemID != "257880716780" || d.PriceCents != 1800 || d.Marketplace != "EBAY_US" ||
+		d.Description != tie["description"] || d.ShortDescription != "A wool tie" || d.ConditionDescription != "A small mark on the back" ||
+		d.Availability != "IN_STOCK" || len(d.Aspects) != 2 || d.Aspects[1] != (ebay.Aspect{Name: "Fabric Type", Value: "55% Wool, 45% Cotton"}) {
+		t.Fatalf("detail %+v", d)
+	}
+
+	// The bare number goes to getItemByLegacyId.
+	if d, err = c.Item(context.Background(), ebay.ItemRef{LegacyID: "257880716780"}, "EBAY_GB"); err != nil || d.Title != "Viyella tie" || d.Marketplace != "EBAY_GB" {
+		t.Fatalf("legacy %+v %v", d, err)
+	}
+	if got := fake.ItemRequests(); !slices.Equal(got, []string{"v1|257880716780|0", "legacy:257880716780"}) {
+		t.Fatalf("requests %v", got)
+	}
+
+	// An ended item may have no price; it still maps.
+	ended := ebaytest.Detail("v1|7|0", "gone", "")
+	delete(ended, "price")
+	fake.Details["v1|7|0"] = ended
+	if d, err = c.Item(context.Background(), ebay.ItemRef{RESTID: "v1|7|0"}, ""); err != nil || d.PriceCents != 0 {
+		t.Fatalf("no price %+v %v", d, err)
+	}
+
+	// 404 is ErrNoItem, still carrying eBay's message.
+	_, err = c.Item(context.Background(), ebay.ItemRef{RESTID: "v1|8|0"}, "")
+	var apiErr *ebay.APIError
+	if !errors.Is(err, ebay.ErrNoItem) || !errors.As(err, &apiErr) || apiErr.Status != 404 {
+		t.Fatalf("missing: %v", err)
+	}
+
+	// A revoked token is renewed once.
+	fake.RevokeNext = true
+	if _, err := c.Item(context.Background(), ebay.ItemRef{RESTID: "v1|257880716780|0"}, ""); err != nil || fake.Tokens() != 2 {
+		t.Fatalf("after revoke: %v, %d tokens", err, fake.Tokens())
+	}
+
+	fake.Fail = http.StatusTooManyRequests
+	if _, err := c.Item(context.Background(), ebay.ItemRef{RESTID: "v1|257880716780|0"}, ""); !errors.Is(err, ebay.ErrRateLimited) {
+		t.Fatalf("rate limit: %v", err)
+	}
+	if _, err := ebay.New(ebay.Config{}).Item(context.Background(), ebay.ItemRef{RESTID: "v1|1|0"}, ""); !errors.Is(err, ebay.ErrNotConfigured) {
+		t.Fatalf("unconfigured: %v", err)
+	}
+}

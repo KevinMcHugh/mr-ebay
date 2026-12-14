@@ -23,6 +23,8 @@ Every surface ends in the same `Endpoint`. REST runs all three steps (`server.Ru
 | `internal/server` | `Endpoint`, `Run`, `BuildViewModel`, and the `Paged` extension; `Server`, which implements the generated `StrictServerInterface`, maps errors to typed responses, and mounts the API with the spec-driven auth guard |
 | `internal/server/<resource>` | one `Endpoint` per operation, each with the narrow store (and eBay) interface its `Interact` takes, plus the resource's view model and its API conversion |
 | `internal/appmcp` | MCP tools and the server's `Instructions` |
+| `internal/ebay` | the eBay client: token, search, one item (`Item`), notification keys; `ebaytest` is the fake |
+| `internal/htmltext` | a seller's HTML description as plain text, and the cap on its length |
 | `internal/web` | the router, page handlers and templates, and the end-to-end tests |
 | `internal/auth` | key and token formats, hashing, `Require`/`Optional` middleware, and the caller on the context |
 | `internal/oauth` | the OAuth 2.1 authorization server (discovery, registration, authorize, token, refresh) |

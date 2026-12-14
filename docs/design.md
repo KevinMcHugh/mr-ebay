@@ -17,6 +17,7 @@ The server does the mechanical work: calling eBay, de-duplicating, tracking pric
 | Ad-hoc search, running a saved search, matches, listing detail, run log: REST and MCP | **done** (`internal/server/listings`, `matches`, `runs`) |
 | Pages: match grid with run and status buttons, listing page with price history | **done** (`internal/web`) |
 | eBay Marketplace Account Deletion notices (`/api/ebay/account-deletion`) | **done** (`internal/server/deletion`) |
+| One item's description and details from eBay (`get_item`) | **done** (`listings.ItemEndpoint`, `ebay.Client.Item`) |
 | Watching and alerts | planned, step 5 |
 
 ## Data model
@@ -49,12 +50,25 @@ Decisions:
 - **Mapping an item:** prices arrive as decimal strings, and `ebay.Cents` parses them without going through a float. An auction with no Buy It Now is priced at `currentBidPrice`. Shipping is the first option's `shippingCost`; when there is none (calculated shipping), it is unknown (`nil`), not free. `feedbackPercentage` is a string, and `itemEndDate` is RFC 3339. The whole summary is kept in `Item.Raw`, which becomes `listings.data`.
 - **Errors:** eBay's `{"errors":[…]}` bodies become an `*ebay.APIError` with their messages. A 429 is `ebay.ErrRateLimited`. No token URL or keyset gives `ebay.ErrNotConfigured`, so the app runs without them, and endpoints will turn that into a clear message.
 - **Config:** `ebay.FromEnv` reads `EBAY_TOKEN_URL`, a Sprites connector that adds the keyset as basic auth on the way to the token endpoint, so the secret never reaches the sprite ([configuration.md](configuration.md)). Off a sprite it reads `EBAY_CLIENT_ID` and `EBAY_CLIENT_SECRET` instead. `EBAY_ENV=sandbox` picks the sandbox host, and `EBAY_API_BASE` points it anywhere else.
-- **Tests:** `ebaytest.New(t)` is a fake eBay (token and search) with eBay's response shapes, paging and error bodies. It records every request so tests can check the filter sent, and it can revoke a token or fail with a status. Later endpoint and end-to-end tests use the same fake.
+- **Tests:** `ebaytest.New(t)` is a fake eBay (token, search, and getItem by either id) with eBay's response shapes, paging and error bodies. It records every request so tests can check the filter sent, and it can revoke a token or fail with a status. Later endpoint and end-to-end tests use the same fake.
 - **Quota:** a run fetches one page (200 items) by default, and watching should run a few times a day, not every minute.
 
 **What was checked, and what was not.** The response field names (`itemSummaries`, `price.value` as a string, `currentBidPrice`, `shippingOptions[].shippingCost`, `seller.feedbackPercentage`, `itemEndDate`) and the fixed-price-only default were checked against published descriptions of the API. eBay's own developer site could not be reached from the build environment, so the token URL, the marketplace header and the price-range syntax are from memory. **Run one real search with sandbox or production credentials before relying on it.**
 
 **Sold prices are not in the Browse API.** As far as I know they come from the Marketplace Insights API, which eBay restricts. So the price history here is asking prices over time, not what things sold for.
+
+## One item in full (done)
+
+Search results carry only a summary: title, price, condition, seller, shipping and URL. Sellers often put what matters only in the description: measurements, fabric, flaws. A listing page fetched over HTTP shows the item details but loads the description in a separate frame, so fetching the page does not get it either. `listings.ItemEndpoint` (`GET /api/ebay/items/{itemId}`, MCP `get_item`) asks eBay for one item and **stores nothing**:
+
+- **Ids:** the `v1|257880716780|0` id search results carry goes to `GET {base}/buy/browse/v1/item/{item_id}` (the pipes percent-encoded). A bare item number, or an `ebay.*/itm/` URL (with or without a title slug), goes to `GET {base}/buy/browse/v1/item/get_item_by_legacy_id?legacy_item_id=…`. `ebay.ParseItemID` reads all three and refuses anything else with a 422 before eBay is called.
+- **What comes back:** the same summary fields as a search result (as a `Listing` with no id), plus `legacyItemId`, `description`, `shortDescription`, `conditionDescription`, `localizedAspects` (as `aspects`, name and value), the first `estimatedAvailabilities[].estimatedAvailabilityStatus` (as `availability`) and `bidCount`.
+- **Description:** seller HTML is mostly template, so `internal/htmltext` turns it into plain text (scripts, styles and tags gone, blocks on their own lines, entities decoded) and cuts it at 8000 characters, with `descriptionTruncated` saying so.
+- **State:** `ended` once `itemEndDate` has passed, `sold_out` when the availability is `OUT_OF_STOCK`, `active` otherwise. eBay's 404 is a 404 here (`ebay.ErrNoItem`): the item does not exist, or has ended or been removed.
+- **Quota:** one request per call. It is for listings worth a closer look, on demand. A later step could have `run_search` fetch details for new matches only, so `wants` can be checked against measurements as well as titles.
+- **Tests:** `internal/htmltext` covers the conversion and the cap; `internal/ebay` covers both ids, a missing price, the 404, a revoked token and the rate limit; `internal/web/run_e2e_test.go` (`TestGetEbayItem`) drives the REST operation against Postgres and the fake, and `TestMCPTools` calls `get_item` with a listing URL.
+
+**What was checked, and what was not.** Not much. eBay's developer site could not be reached from the build environment, so both paths, every field name above, and the 404 for an ended item are from memory. The fake eBay (`ebaytest.Server.Details`) serves the shapes this code expects, which proves the code and not the shapes. **Fetch one real item before relying on it,** and check in particular that `description` comes back without a `fieldgroups` parameter, and what a multi-variation item fetched by its bare number returns.
 
 ## Running a search (steps 2 and 3, done)
 
@@ -123,6 +137,7 @@ An alert is a match that is new or whose price dropped, with a total at or below
 | `list_matches` | a search's matches, filtered by status, newest first | done |
 | `set_match_status` | mark matches seen, starred or dismissed | done |
 | `get_listing` | one listing with its price history and which searches found it | done |
+| `get_item` | one item from eBay now: the seller's description as text, the item details, its state; stores nothing | done |
 | `list_alerts`, `ack_alerts` | what a watcher should report, and marking it reported | planned |
 | `list_runs` | recent runs and their errors: "is the watcher actually working?" | done |
 

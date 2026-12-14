@@ -244,6 +244,19 @@ func (s *Server) SearchEbay(ctx context.Context, req apigen.SearchEbayRequestObj
 	return resp, err
 }
 
+func (s *Server) GetEbayItem(ctx context.Context, req apigen.GetEbayItemRequestObject) (apigen.GetEbayItemResponseObject, error) {
+	resp, err := Run(ctx, listings.ItemGetter(s.ebay), listings.ItemEndpoint{}, req)
+	switch {
+	case isNotFound(err):
+		return apigen.GetEbayItem404JSONResponse{NotFoundJSONResponse: notFound(err)}, nil
+	case isUnprocessable(err):
+		return apigen.GetEbayItem422JSONResponse{UnprocessableJSONResponse: unprocessable(err)}, nil
+	case isUpstream(err):
+		return apigen.GetEbayItem502JSONResponse{UpstreamJSONResponse: upstream(err)}, nil
+	}
+	return resp, err
+}
+
 func (s *Server) RunSearch(ctx context.Context, req apigen.RunSearchRequestObject) (apigen.RunSearchResponseObject, error) {
 	resp, err := Run(ctx, runs.Deps(s.store, s.ebay), runs.RunEndpoint{Links: s.links}, req)
 	switch {

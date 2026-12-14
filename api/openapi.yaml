@@ -381,6 +381,46 @@ paths:
         "502":
           $ref: "#/components/responses/Upstream"
 
+  /ebay/items/{itemId}:
+    get:
+      operationId: getEbayItem
+      summary: One eBay item in full, fetched from eBay now
+      description: >-
+        The seller's description (as plain text, capped), the item details
+        and the item's state, which search results do not carry. Nothing is
+        stored. Each call is one eBay request, so call it for listings worth
+        a closer look, not for every result.
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          description: >-
+            The listing's ebayItemId (v1|257880716780|0, with the pipes
+            percent-encoded), the bare item number (257880716780), or the
+            listing's ebay.com/itm/ URL.
+          schema:
+            type: string
+        - name: marketplace
+          in: query
+          description: eBay marketplace id, default EBAY_US.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EbayItem"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        "502":
+          $ref: "#/components/responses/Upstream"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -725,6 +765,53 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Listing"
+
+    ItemAspect:
+      type: object
+      required: [name, value]
+      properties:
+        name:
+          type: string
+        value:
+          type: string
+
+    EbayItem:
+      type: object
+      required: [listing, state, description, descriptionTruncated, aspects]
+      properties:
+        listing:
+          $ref: "#/components/schemas/Listing"
+        legacyItemId:
+          type: string
+          description: The item number in the listing's URL.
+        state:
+          type: string
+          enum: [active, ended, sold_out]
+          description: >-
+            ended once its end time has passed; sold_out when eBay says it is
+            out of stock; active otherwise.
+        availability:
+          type: string
+          description: eBay's estimatedAvailabilityStatus, e.g. IN_STOCK; omitted when eBay gave none.
+        bidCount:
+          type: integer
+          description: Bids so far, for an auction.
+          x-go-type-skip-optional-pointer: false
+        conditionDescription:
+          type: string
+          description: The seller's own words on condition, such as flaws.
+        shortDescription:
+          type: string
+        description:
+          type: string
+          description: The seller's description as plain text, cut at 8000 characters.
+        descriptionTruncated:
+          type: boolean
+        aspects:
+          type: array
+          description: The item details ("item specifics"), in eBay's order.
+          items:
+            $ref: "#/components/schemas/ItemAspect"
 
     Match:
       type: object
