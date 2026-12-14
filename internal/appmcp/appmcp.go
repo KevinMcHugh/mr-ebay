@@ -33,12 +33,13 @@ Finding things:
 1. search_ebay tries a query without saving anything. Use it to tune keywords and filters with the user.
 2. create_search saves it. Put hard filters in the filter fields and everything else the user said in wants.
 3. run_search fetches from eBay and returns the matches this search had not found before, plus price drops. Judge each one against the search's wants and tell the user about the ones that fit, with their links. Mark what you reported seen with set_match_status, and dismissed what clearly does not fit, so the next run only surfaces what is new.
+Results carry only a listing's summary. When wants turns on something a title cannot show (measurements, fabric, flaws), get_item fetches the seller's description and item details for a listing that otherwise fits; it uses eBay quota, so do not call it for every result.
 list_matches shows what a search has found (filter by status: new, seen, starred, dismissed), and get_listing gives one listing's price history and every search that found it. list_runs says whether runs are working, with their errors. The list_ tools return a page at a time (100 unless you ask for up to 200) and a next cursor: to see more, call again with after set to next, until next is empty.
 
 list_searches and get_search show what the user is after; update_search and delete_search change them (confirm before deleting). Prices are integer cents of the search's currency (USD unless set), and 0 means no limit. Set watch only when the user wants to hear about new matches without asking.`
 
 // NewServer builds the MCP server with every tool registered.
-func NewServer(store server.Store, eb ebay.Searcher, links app.Links) *mcpsdk.Server {
+func NewServer(store server.Store, eb ebay.API, links app.Links) *mcpsdk.Server {
 	s := mcpsdk.NewServer(&mcpsdk.Implementation{Name: app.Name, Version: "0.1.0"},
 		&mcpsdk.ServerOptions{Instructions: Instructions})
 	registerRead(s, store, links)
@@ -201,6 +202,15 @@ type SearchEbayOutput struct {
 	Listings []listings.Listing `json:"listings"`
 }
 
+type GetItemInput struct {
+	ItemID      string `json:"itemId" jsonschema:"the listing's ebayItemId (v1|257880716780|0), the bare item number, or its ebay.com/itm/ URL"`
+	Marketplace string `json:"marketplace,omitempty" jsonschema:"eBay marketplace id, default EBAY_US"`
+}
+
+type GetItemOutput struct {
+	Item listings.Item `json:"item"`
+}
+
 type RunOutput struct {
 	runs.Result
 }
@@ -245,7 +255,7 @@ type ListRunsOutput struct {
 	Next string     `json:"next" jsonschema:"send as after for the next page; empty on the last page"`
 }
 
-func registerEbay(s *mcpsdk.Server, store server.Store, eb ebay.Searcher, links app.Links) {
+func registerEbay(s *mcpsdk.Server, store server.Store, eb ebay.API, links app.Links) {
 	mcpsdk.AddTool(s, &mcpsdk.Tool{
 		Name:        "search_ebay",
 		Description: "Search eBay now without saving anything. Use it to try keywords and filters before create_search. Each call uses eBay quota, so do not loop on it.",
@@ -258,6 +268,16 @@ func registerEbay(s *mcpsdk.Server, store server.Store, eb ebay.Searcher, links 
 			},
 		})
 		return nil, SearchEbayOutput{Total: vm.Total, Listings: vm.Listings}, err
+	})
+
+	mcpsdk.AddTool(s, &mcpsdk.Tool{
+		Name:        "get_item",
+		Description: "Fetch one item from eBay now, for what search results leave out: the seller's description as plain text (measurements, fabric, flaws often appear only there; cut at 8000 characters), the item details (aspects), the seller's condition notes, and whether it is still active. Stores nothing. Each call uses eBay quota, so call it for listings that look promising and need checking against the search's wants, not for every result.",
+	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in GetItemInput) (*mcpsdk.CallToolResult, GetItemOutput, error) {
+		vm, err := server.BuildViewModel(ctx, listings.ItemGetter(eb), listings.ItemEndpoint{}, apigen.GetEbayItemRequestObject{
+			ItemId: in.ItemID, Params: apigen.GetEbayItemParams{Marketplace: in.Marketplace},
+		})
+		return nil, GetItemOutput{Item: vm}, err
 	})
 
 	mcpsdk.AddTool(s, &mcpsdk.Tool{

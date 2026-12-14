@@ -63,6 +63,7 @@ func TestAnonymousCallers(t *testing.T) {
 		{"GET", "/api/listings/l1"},
 		{"GET", "/api/runs"},
 		{"GET", "/api/ebay/search?q=x"},
+		{"GET", "/api/ebay/items/v1%7C1%7C0"},
 	} {
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`)))

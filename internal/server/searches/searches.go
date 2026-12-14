@@ -149,6 +149,19 @@ func fieldsOf(r dbgen.Search) Fields {
 	}
 }
 
+// CleanMarketplace is m upper-cased, EBAY_US when empty, or app.ErrBadInput
+// when it is not an eBay marketplace id.
+func CleanMarketplace(m string) (string, error) {
+	m = strings.ToUpper(strings.TrimSpace(m))
+	if m == "" {
+		return "EBAY_US", nil
+	}
+	if !marketplaceRE.MatchString(m) {
+		return "", fmt.Errorf("%w: marketplace %q is not an eBay marketplace id like EBAY_US", app.ErrBadInput, m)
+	}
+	return m, nil
+}
+
 // Clean trims and normalizes f and checks every bound, returning
 // app.ErrBadInput naming the first field that is wrong.
 func Clean(f Fields) (Fields, error) {

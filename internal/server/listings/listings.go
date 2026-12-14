@@ -1,9 +1,12 @@
 // Package listings holds the Listing view model every surface shows, the
-// ad-hoc eBay search (which stores nothing), and the listing detail.
+// ad-hoc eBay search and the eBay item lookup (which store nothing), and the
+// stored listing's detail.
 package listings
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -12,6 +15,7 @@ import (
 	"github.com/KevinMcHugh/mr-ebay/internal/app"
 	dbgen "github.com/KevinMcHugh/mr-ebay/internal/db/gen"
 	"github.com/KevinMcHugh/mr-ebay/internal/ebay"
+	"github.com/KevinMcHugh/mr-ebay/internal/htmltext"
 	"github.com/KevinMcHugh/mr-ebay/internal/server/searches"
 )
 
@@ -161,6 +165,111 @@ func (SearchEndpoint) Render(vm AdHoc) apigen.SearchEbayResponseObject {
 		out[i] = ToAPI(l)
 	}
 	return apigen.SearchEbay200JSONResponse{Total: vm.Total, Listings: out}
+}
+
+// -----------------------------------------------------------------------------
+// One eBay item
+// -----------------------------------------------------------------------------
+
+// MaxDescriptionChars caps an item's description. Sellers' HTML is often
+// mostly template, and what is left after stripping it still runs long.
+const MaxDescriptionChars = 8000
+
+// Item states.
+const (
+	StateActive  = "active"
+	StateEnded   = "ended"
+	StateSoldOut = "sold_out"
+)
+
+// ItemGetter is the eBay client.
+type ItemGetter interface {
+	Item(ctx context.Context, ref ebay.ItemRef, marketplace string) (ebay.ItemDetail, error)
+}
+
+// Aspect is one item detail ("item specific"), such as Length: 63 in.
+type Aspect struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// Item is one eBay item in full: the summary fields a search shows, plus
+// the seller's description, the item details and the item's state.
+type Item struct {
+	Listing              Listing  `json:"listing"`
+	LegacyItemID         string   `json:"legacyItemId,omitempty"`
+	State                string   `json:"state"`
+	Availability         string   `json:"availability,omitempty"`
+	BidCount             *int     `json:"bidCount,omitempty"`
+	ConditionDescription string   `json:"conditionDescription,omitempty"`
+	ShortDescription     string   `json:"shortDescription,omitempty"`
+	Description          string   `json:"description"`
+	DescriptionTruncated bool     `json:"descriptionTruncated"`
+	Aspects              []Aspect `json:"aspects"`
+}
+
+// ItemEndpoint fetches one item from eBay and stores nothing. It is the only
+// way to see what sellers often put only in the description: measurements,
+// fabric, flaws.
+type ItemEndpoint struct{}
+
+// itemModel is the item and when it was fetched, which decides whether it
+// has ended.
+type itemModel struct {
+	Detail    ebay.ItemDetail
+	FetchedAt time.Time
+}
+
+func (ItemEndpoint) Interact(ctx context.Context, eb ItemGetter, req apigen.GetEbayItemRequestObject) (itemModel, error) {
+	ref, err := ebay.ParseItemID(req.ItemId)
+	if err != nil {
+		return itemModel{}, fmt.Errorf("%w: %q is %w", app.ErrBadInput, req.ItemId, err)
+	}
+	mkt, err := searches.CleanMarketplace(req.Params.Marketplace)
+	if err != nil {
+		return itemModel{}, err
+	}
+	d, err := eb.Item(ctx, ref, mkt)
+	switch {
+	case errors.Is(err, ebay.ErrNoItem):
+		return itemModel{}, fmt.Errorf("%w: %w", app.ErrNotFound, err)
+	case err != nil:
+		return itemModel{}, app.Upstream(err)
+	}
+	return itemModel{Detail: d, FetchedAt: time.Now()}, nil
+}
+
+func (ItemEndpoint) Build(m itemModel) Item {
+	d := m.Detail
+	desc, cut := htmltext.Cap(htmltext.Text(d.Description), MaxDescriptionChars)
+	out := Item{
+		Listing: FromItem(d.Item), LegacyItemID: d.LegacyItemID, State: StateActive, Availability: d.Availability,
+		BidCount: d.BidCount, ConditionDescription: d.ConditionDescription, ShortDescription: d.ShortDescription,
+		Description: desc, DescriptionTruncated: cut, Aspects: make([]Aspect, len(d.Aspects)),
+	}
+	for i, a := range d.Aspects {
+		out.Aspects[i] = Aspect{Name: a.Name, Value: a.Value}
+	}
+	switch {
+	case d.EndsAt != nil && !d.EndsAt.After(m.FetchedAt):
+		out.State = StateEnded
+	case d.Availability == "OUT_OF_STOCK":
+		out.State = StateSoldOut
+	}
+	return out
+}
+
+func (ItemEndpoint) Render(it Item) apigen.GetEbayItemResponseObject {
+	out := apigen.GetEbayItem200JSONResponse{
+		Listing: ToAPI(it.Listing), LegacyItemId: it.LegacyItemID, State: apigen.EbayItemState(it.State),
+		Availability: it.Availability, BidCount: it.BidCount, ConditionDescription: it.ConditionDescription,
+		ShortDescription: it.ShortDescription, Description: it.Description, DescriptionTruncated: it.DescriptionTruncated,
+		Aspects: make([]apigen.ItemAspect, len(it.Aspects)),
+	}
+	for i, a := range it.Aspects {
+		out.Aspects[i] = apigen.ItemAspect{Name: a.Name, Value: a.Value}
+	}
+	return out
 }
 
 // -----------------------------------------------------------------------------

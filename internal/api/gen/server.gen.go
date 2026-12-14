@@ -22,6 +22,27 @@ import (
 	"github.com/oapi-codegen/runtime"
 )
 
+// Defines values for EbayItemState.
+const (
+	Active  EbayItemState = "active"
+	Ended   EbayItemState = "ended"
+	SoldOut EbayItemState = "sold_out"
+)
+
+// Valid indicates whether the value is a known member of the EbayItemState enum.
+func (e EbayItemState) Valid() bool {
+	switch e {
+	case Active:
+		return true
+	case Ended:
+		return true
+	case SoldOut:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MatchStatus.
 const (
 	Dismissed MatchStatus = "dismissed"
@@ -74,6 +95,36 @@ type DeletionChallengeResponse struct {
 	ChallengeResponse string `json:"challengeResponse"`
 }
 
+// EbayItem defines model for EbayItem.
+type EbayItem struct {
+	// Aspects The item details ("item specifics"), in eBay's order.
+	Aspects []ItemAspect `json:"aspects"`
+
+	// Availability eBay's estimatedAvailabilityStatus, e.g. IN_STOCK; omitted when eBay gave none.
+	Availability string `json:"availability,omitempty"`
+
+	// BidCount Bids so far, for an auction.
+	BidCount *int `json:"bidCount,omitempty"`
+
+	// ConditionDescription The seller's own words on condition, such as flaws.
+	ConditionDescription string `json:"conditionDescription,omitempty"`
+
+	// Description The seller's description as plain text, cut at 8000 characters.
+	Description          string `json:"description"`
+	DescriptionTruncated bool   `json:"descriptionTruncated"`
+
+	// LegacyItemId The item number in the listing's URL.
+	LegacyItemId     string  `json:"legacyItemId,omitempty"`
+	Listing          Listing `json:"listing"`
+	ShortDescription string  `json:"shortDescription,omitempty"`
+
+	// State ended once its end time has passed; sold_out when eBay says it is out of stock; active otherwise.
+	State EbayItemState `json:"state"`
+}
+
+// EbayItemState ended once its end time has passed; sold_out when eBay says it is out of stock; active otherwise.
+type EbayItemState string
+
 // EbaySearchResult defines model for EbaySearchResult.
 type EbaySearchResult struct {
 	Listings []Listing `json:"listings"`
@@ -85,6 +136,12 @@ type EbaySearchResult struct {
 // Error defines model for Error.
 type Error struct {
 	Error string `json:"error"`
+}
+
+// ItemAspect defines model for ItemAspect.
+type ItemAspect struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 // Listing defines model for Listing.
@@ -349,6 +406,12 @@ type EbayAccountDeletionParams struct {
 	XEBAYSIGNATURE string `json:"X-EBAY-SIGNATURE"`
 }
 
+// GetEbayItemParams defines parameters for GetEbayItem.
+type GetEbayItemParams struct {
+	// Marketplace eBay marketplace id, default EBAY_US.
+	Marketplace string `form:"marketplace,omitempty" json:"marketplace,omitempty"`
+}
+
 // SearchEbayParams defines parameters for SearchEbay.
 type SearchEbayParams struct {
 	// Q eBay keywords.
@@ -418,6 +481,9 @@ type ServerInterface interface {
 	// EbayAccountDeletion Forget an eBay user who closed their account
 	// (POST /ebay/account-deletion)
 	EbayAccountDeletion(w http.ResponseWriter, r *http.Request, params EbayAccountDeletionParams)
+	// GetEbayItem One eBay item in full, fetched from eBay now
+	// (GET /ebay/items/{itemId})
+	GetEbayItem(w http.ResponseWriter, r *http.Request, itemId string, params GetEbayItemParams)
 	// SearchEbay Search eBay without saving anything
 	// (GET /ebay/search)
 	SearchEbay(w http.ResponseWriter, r *http.Request, params SearchEbayParams)
@@ -469,6 +535,12 @@ func (_ Unimplemented) EbayDeletionChallenge(w http.ResponseWriter, r *http.Requ
 // EbayAccountDeletion Forget an eBay user who closed their account
 // (POST /ebay/account-deletion)
 func (_ Unimplemented) EbayAccountDeletion(w http.ResponseWriter, r *http.Request, params EbayAccountDeletionParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// GetEbayItem One eBay item in full, fetched from eBay now
+// (GET /ebay/items/{itemId})
+func (_ Unimplemented) GetEbayItem(w http.ResponseWriter, r *http.Request, itemId string, params GetEbayItemParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -622,6 +694,48 @@ func (siw *ServerInterfaceWrapper) EbayAccountDeletion(w http.ResponseWriter, r 
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.EbayAccountDeletion(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetEbayItem operation middleware
+func (siw *ServerInterfaceWrapper) GetEbayItem(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "itemId" -------------
+	var itemId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "itemId", chi.URLParam(r, "itemId"), &itemId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "itemId", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetEbayItemParams
+
+	// ------------- Optional query parameter "marketplace" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "marketplace", r.URL.Query(), &params.Marketplace, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "marketplace"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "marketplace", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetEbayItem(w, r, itemId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1268,6 +1382,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/ebay/search", wrapper.SearchEbay)
 	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/ebay/items/{itemId}", wrapper.GetEbayItem)
+	})
 
 	return r
 }
@@ -1382,6 +1499,82 @@ func (response EbayAccountDeletion412JSONResponse) VisitEbayAccountDeletionRespo
 type EbayAccountDeletion502JSONResponse struct{ UpstreamJSONResponse }
 
 func (response EbayAccountDeletion502JSONResponse) VisitEbayAccountDeletionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEbayItemRequestObject struct {
+	ItemId string `json:"itemId"`
+	Params GetEbayItemParams
+}
+
+type GetEbayItemResponseObject interface {
+	VisitGetEbayItemResponse(w http.ResponseWriter) error
+}
+
+type GetEbayItem200JSONResponse EbayItem
+
+func (response GetEbayItem200JSONResponse) VisitGetEbayItemResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEbayItem401TextResponse UnauthorizedTextResponse
+
+func (response GetEbayItem401TextResponse) VisitGetEbayItemResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", "text/plain")
+	w.WriteHeader(401)
+
+	_, err := w.Write([]byte(fmt.Sprint(response)))
+	return err
+}
+
+type GetEbayItem404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response GetEbayItem404JSONResponse) VisitGetEbayItemResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEbayItem422JSONResponse struct{ UnprocessableJSONResponse }
+
+func (response GetEbayItem422JSONResponse) VisitGetEbayItemResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetEbayItem502JSONResponse struct{ UpstreamJSONResponse }
+
+func (response GetEbayItem502JSONResponse) VisitGetEbayItemResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response); err != nil {
@@ -2044,6 +2237,9 @@ type StrictServerInterface interface {
 	// EbayAccountDeletion Forget an eBay user who closed their account
 	// (POST /ebay/account-deletion)
 	EbayAccountDeletion(ctx context.Context, request EbayAccountDeletionRequestObject) (EbayAccountDeletionResponseObject, error)
+	// GetEbayItem One eBay item in full, fetched from eBay now
+	// (GET /ebay/items/{itemId})
+	GetEbayItem(ctx context.Context, request GetEbayItemRequestObject) (GetEbayItemResponseObject, error)
 	// SearchEbay Search eBay without saving anything
 	// (GET /ebay/search)
 	SearchEbay(ctx context.Context, request SearchEbayRequestObject) (SearchEbayResponseObject, error)
@@ -2173,6 +2369,33 @@ func (sh *strictHandler) EbayAccountDeletion(w http.ResponseWriter, r *http.Requ
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(EbayAccountDeletionResponseObject); ok {
 		if err := validResponse.VisitEbayAccountDeletionResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetEbayItem operation middleware
+func (sh *strictHandler) GetEbayItem(w http.ResponseWriter, r *http.Request, itemId string, params GetEbayItemParams) {
+	var request GetEbayItemRequestObject
+
+	request.ItemId = itemId
+	request.Params = params
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetEbayItem(ctx, request.(GetEbayItemRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetEbayItem")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetEbayItemResponseObject); ok {
+		if err := validResponse.VisitGetEbayItemResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {
@@ -2513,78 +2736,87 @@ func (sh *strictHandler) RunSearch(w http.ResponseWriter, r *http.Request, searc
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"2UKfPpOf+f8Lzfsn09QDYsWQa///AA==",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

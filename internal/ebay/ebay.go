@@ -1,5 +1,6 @@
 // Package ebay is the app's one door to eBay: an application token from the
-// OAuth client-credentials grant, and the Browse API's item_summary/search.
+// OAuth client-credentials grant, the Browse API's item_summary/search, and
+// its getItem for one item's description and details.
 // See docs/design.md, "eBay integration".
 //
 // Endpoints never import the HTTP client directly. They take a Searcher, as
@@ -48,6 +49,12 @@ var (
 	ErrNotConfigured = errors.New("eBay is not configured: set EBAY_TOKEN_URL to its Sprites connector (or, off a sprite, EBAY_CLIENT_ID and EBAY_CLIENT_SECRET)")
 	// ErrRateLimited is eBay refusing for quota (HTTP 429).
 	ErrRateLimited = errors.New("eBay rate limit reached; try again later")
+	// ErrNoItem is eBay answering 404 for an item: it does not exist, or
+	// it has ended or been removed.
+	ErrNoItem = errors.New("eBay has no such item; it may have ended or been removed")
+	// ErrBadItemID is an item id that is neither eBay's v1|…|… form, a bare
+	// legacy number, nor a listing URL.
+	ErrBadItemID = errors.New("not an eBay item id: give v1|<number>|<number>, the bare item number, or the listing's ebay.com/itm/ URL")
 )
 
 // Searcher is what an endpoint needs from eBay.
@@ -61,11 +68,18 @@ type KeyFetcher interface {
 	PublicKey(ctx context.Context, kid string) (string, error)
 }
 
+// ItemGetter fetches one item in full: its description and item details,
+// which search results do not carry.
+type ItemGetter interface {
+	Item(ctx context.Context, ref ItemRef, marketplace string) (ItemDetail, error)
+}
+
 // API is everything the app asks of eBay. *Client implements it; each
 // endpoint narrows it to the part it calls.
 type API interface {
 	Searcher
 	KeyFetcher
+	ItemGetter
 }
 
 // Query is one search, in the app's terms. Prices are cents of Currency,
@@ -470,6 +484,170 @@ func decode(resp *http.Response, out any) error {
 }
 
 // -----------------------------------------------------------------------------
+// One item
+// -----------------------------------------------------------------------------
+
+// ItemRef names one item, in one of the two ways the Browse API takes:
+// RESTID is the v1|…|… id search results carry, and LegacyID the bare item
+// number in a listing's URL. Exactly one is set.
+type ItemRef struct {
+	RESTID   string
+	LegacyID string
+}
+
+func (r ItemRef) String() string {
+	if r.RESTID != "" {
+		return r.RESTID
+	}
+	return r.LegacyID
+}
+
+// ParseItemID reads an item id as search results give it (v1|257880716780|0),
+// as a bare item number (257880716780), or as a listing URL
+// (https://www.ebay.com/itm/257880716780?…, with or without a title slug
+// before the number). Anything else is ErrBadItemID.
+func ParseItemID(s string) (ItemRef, error) {
+	s = strings.TrimSpace(s)
+	if parts := strings.Split(s, "|"); len(parts) == 3 && parts[0] == "v1" && digits(parts[1]) && digits(parts[2]) {
+		return ItemRef{RESTID: s}, nil
+	}
+	if digits(s) {
+		return ItemRef{LegacyID: s}, nil
+	}
+	if u, err := url.Parse(s); err == nil && strings.Contains(u.Host, "ebay.") {
+		segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(segs) >= 2 && segs[0] == "itm" && digits(segs[len(segs)-1]) {
+			return ItemRef{LegacyID: segs[len(segs)-1]}, nil
+		}
+	}
+	return ItemRef{}, ErrBadItemID
+}
+
+func digits(s string) bool {
+	return s != "" && len(s) <= 20 && strings.Trim(s, "0123456789") == ""
+}
+
+// Aspect is one of eBay's item details ("item specifics"), such as
+// Length: Long (More Than 60").
+type Aspect struct {
+	Name  string
+	Value string
+}
+
+// ItemDetail is one item from getItem: the summary fields search returns,
+// plus what only the item itself carries.
+type ItemDetail struct {
+	Item
+	LegacyItemID string
+	// Description is the seller's description, HTML as eBay sent it.
+	Description          string
+	ShortDescription     string
+	ConditionDescription string
+	Aspects              []Aspect
+	// Availability is the first estimatedAvailabilityStatus (IN_STOCK,
+	// LIMITED_STOCK or OUT_OF_STOCK), empty when eBay gave none.
+	Availability string
+	// BidCount is set for an auction.
+	BidCount *int
+}
+
+// detail is the part of getItem's response that search's summary lacks.
+type detail struct {
+	LegacyItemID         string `json:"legacyItemId"`
+	Description          string `json:"description"`
+	ShortDescription     string `json:"shortDescription"`
+	ConditionDescription string `json:"conditionDescription"`
+	LocalizedAspects     []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	} `json:"localizedAspects"`
+	EstimatedAvailabilities []struct {
+		Status string `json:"estimatedAvailabilityStatus"`
+	} `json:"estimatedAvailabilities"`
+	BidCount *int `json:"bidCount"`
+}
+
+// Item fetches one item with getItem (a v1 id) or getItemByLegacyId (a bare
+// number). eBay's 404 is ErrNoItem.
+func (c *Client) Item(ctx context.Context, ref ItemRef, marketplace string) (ItemDetail, error) {
+	if !c.configured() {
+		return ItemDetail{}, ErrNotConfigured
+	}
+	if marketplace == "" {
+		marketplace = "EBAY_US"
+	}
+	var endpoint string
+	switch {
+	case ref.RESTID != "":
+		endpoint = c.cfg.BaseURL + "/buy/browse/v1/item/" + url.PathEscape(ref.RESTID)
+	case ref.LegacyID != "":
+		endpoint = c.cfg.BaseURL + "/buy/browse/v1/item/get_item_by_legacy_id?" + url.Values{"legacy_item_id": {ref.LegacyID}}.Encode()
+	default:
+		return ItemDetail{}, ErrBadItemID
+	}
+	for attempt := 0; ; attempt++ {
+		token, err := c.accessToken(ctx)
+		if err != nil {
+			return ItemDetail{}, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return ItemDetail{}, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-EBAY-C-MARKETPLACE-ID", marketplace)
+		req.Header.Set("Accept", "application/json")
+		resp, err := c.cfg.HTTP.Do(req)
+		if err != nil {
+			return ItemDetail{}, fmt.Errorf("eBay item: %w", err)
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			resp.Body.Close()
+			c.dropToken(token)
+			continue
+		}
+		var raw json.RawMessage
+		if err := decode(resp, &raw); err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+				return ItemDetail{}, fmt.Errorf("%w (%s): %w", ErrNoItem, ref, err)
+			}
+			return ItemDetail{}, err
+		}
+		d, err := toDetail(raw)
+		if err != nil {
+			return ItemDetail{}, err
+		}
+		d.Marketplace = marketplace
+		return d, nil
+	}
+}
+
+func toDetail(raw json.RawMessage) (ItemDetail, error) {
+	// An item that has sold out or ended may come back with no price, so
+	// a missing price is not an error here, as it is in search results.
+	it, err := mapItem(raw, false)
+	if err != nil {
+		return ItemDetail{}, err
+	}
+	var d detail
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return ItemDetail{}, fmt.Errorf("eBay item: %w", err)
+	}
+	out := ItemDetail{
+		Item: it, LegacyItemID: d.LegacyItemID, Description: d.Description, ShortDescription: d.ShortDescription,
+		ConditionDescription: d.ConditionDescription, BidCount: d.BidCount, Aspects: []Aspect{},
+	}
+	for _, a := range d.LocalizedAspects {
+		out.Aspects = append(out.Aspects, Aspect{Name: a.Name, Value: a.Value})
+	}
+	if len(d.EstimatedAvailabilities) > 0 {
+		out.Availability = d.EstimatedAvailabilities[0].Status
+	}
+	return out, nil
+}
+
+// -----------------------------------------------------------------------------
 // Query to filter
 // -----------------------------------------------------------------------------
 
@@ -561,6 +739,12 @@ type summary struct {
 }
 
 func toItem(raw json.RawMessage) (Item, error) {
+	return mapItem(raw, true)
+}
+
+// mapItem copies raw's summary fields into an Item. Without needPrice, an
+// item with no price maps with a price of 0.
+func mapItem(raw json.RawMessage, needPrice bool) (Item, error) {
 	var s summary
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return Item{}, fmt.Errorf("eBay item: %w", err)
@@ -572,12 +756,18 @@ func toItem(raw json.RawMessage) (Item, error) {
 	if price == nil || price.Value == "" {
 		price = s.CurrentBidPrice
 	}
-	if price == nil || price.Value == "" {
+	var cents int64
+	switch {
+	case price != nil && price.Value != "":
+		c, err := Cents(price.Value)
+		if err != nil {
+			return Item{}, fmt.Errorf("eBay item %s: price: %w", s.ItemID, err)
+		}
+		cents = c
+	case needPrice:
 		return Item{}, fmt.Errorf("eBay item %s: no price", s.ItemID)
-	}
-	cents, err := Cents(price.Value)
-	if err != nil {
-		return Item{}, fmt.Errorf("eBay item %s: price: %w", s.ItemID, err)
+	default:
+		price = &amount{}
 	}
 	it := Item{
 		ItemID:        s.ItemID,
